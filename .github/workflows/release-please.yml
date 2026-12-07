@@ -167,7 +167,14 @@ jobs:
             fi
             sleep 5
           done
-          git merge-base --is-ancestor "$GITHUB_SHA" "$head"
+          # Release Please leaves the open PR behind when this push does not change
+          # the proposal (docs, ci, chore, and the like). Do not fail that run.
+          # The next refresh that moves the release branch onto this main commit
+          # stamps the pending date and folds fragments.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$head"; then
+            echo "::notice::Release PR #$number is not based on this main commit. Fragments and the pending date are applied on the next Release Please refresh of that branch."
+            exit 0
+          fi
           # Execute only the same tooling as main. A prior finalization may have
           # removed fragments, but the release branch may never change their contents.
           git diff --name-status --no-renames -z "$GITHUB_SHA" "$head" > "$RUNNER_TEMP/release-diff"

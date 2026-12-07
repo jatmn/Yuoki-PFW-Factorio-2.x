@@ -113,11 +113,44 @@ def _as_lf(text):
     return text.replace('\r\n', '\n')
 
 
+# A Factorio separator is 99 dashes at the start of a line. A bullet may contain
+# the same run of dashes without starting a new section.
+_LINE_SEPARATOR = re.compile(r'(?m)^-{99}(?=\r?\n|$)')
+
+
+def _split_on_separator(text, start=0):
+    """Return (before, separator, after) for the next line-start 99-dash separator.
+
+    `separator` includes its own newline bytes. When there is no later separator,
+    `before` is the remainder and the other two results are empty.
+    """
+    match = _LINE_SEPARATOR.search(text, start)
+    if match is None:
+        return text[start:], '', ''
+    end = match.end()
+    if text.startswith('\r\n', end):
+        end += 2
+    elif text.startswith('\n', end):
+        end += 1
+    return text[start:match.start()], text[match.start():end], text[end:]
+
+
+def _date_line_value(line):
+    """The text after a `Date:` header, or None when `line` is not one.
+
+    Factorio writes `Date: value`. A header without the space is the same line,
+    so a refresh replaces it instead of adding a second header.
+    """
+    if not line.startswith('Date:'):
+        return None
+    return line[5:].lstrip(' ')
+
+
 def split_notes(text):
     if not text.startswith(PENDING):
         return None, text
-    notes, separator, history = text[len(PENDING):].partition(SEPARATOR)
-    if any(line.startswith('Date:') for line in notes.splitlines()):
+    notes, separator, history = _split_on_separator(text, len(PENDING))
+    if any(_date_line_value(line) is not None for line in notes.splitlines()):
         raise ValueError('Unreleased notes must not have a date')
     return notes, separator + history
 
@@ -128,9 +161,12 @@ def notes_dir(root, layout=None):
 
 def fragment_files(directory):
     """Regular *.txt note files, or an empty list when the directory is absent."""
+    # A dangling symlink does not exist. Reject it before that check.
+    if directory.is_symlink():
+        raise ValueError('changelog/unreleased must be a directory')
     if not directory.exists():
         return []
-    if directory.is_symlink() or not directory.is_dir():
+    if not directory.is_dir():
         raise ValueError('changelog/unreleased must be a directory')
     files = []
     for path in sorted(directory.iterdir(), key=lambda item: item.name):
@@ -177,7 +213,11 @@ def clear_fragments(root, layout=None):
 
 
 def _section_day(section):
-    return next((line[6:] for line in section.splitlines() if line.startswith('Date: ')), None)
+    for line in section.splitlines():
+        value = _date_line_value(line)
+        if value is not None:
+            return value
+    return None
 
 
 def _assert_newer(version, history, source, layout):
@@ -306,7 +346,7 @@ def require_stable_dates(info, text):
     normalized = _as_lf(text) if isinstance(text, str) else ''
     if not isinstance(text, str) or not normalized.startswith(SEPARATOR):
         raise ValueError('Changelog must begin with the Factorio 99-dash separator')
-    section = normalized.split(SEPARATOR, 2)[1]
+    section, _separator, _older = _split_on_separator(normalized[len(SEPARATOR):])
     stamped = _section_day(section)
     if _copyable_day(stamped):
         if info.get('date') != stamped:
@@ -366,6 +406,28 @@ def _render_categories(order, grouped):
     )
 
 
+def _logical_entries(lines):
+    """Group a bullet with its continuation lines. Other lines stand alone."""
+    entries = []
+    current = None
+    for line in lines:
+        if re.match(r'    - \S', line):
+            if current:
+                entries.append(tuple(current))
+            current = [line]
+        elif current is not None and re.match(r'      \S', line):
+            current.append(line)
+        else:
+            if current:
+                entries.append(tuple(current))
+                current = None
+            if line:
+                entries.append((line,))
+    if current:
+        entries.append(tuple(current))
+    return entries
+
+
 def _merge_section_body(section, notes):
     """Keep the pending section's lines. Fragment lines join the matching category."""
     lines = section.splitlines()
@@ -374,7 +436,7 @@ def _merge_section_body(section, notes):
     body_lines = []
     skipped_date = False
     for line in lines[1:]:
-        if not skipped_date and line.startswith('Date:'):
+        if not skipped_date and _date_line_value(line) is not None:
             skipped_date = True
             continue
         body_lines.append(line)
@@ -382,13 +444,13 @@ def _merge_section_body(section, notes):
     if notes and notes.strip():
         extra_order, extra = _section_categories(notes)
         for name in extra_order:
-            seen = set(grouped.get(name, []))
-            for line in extra[name]:
-                if line in seen:
-                    label = line[6:] if line.startswith('    - ') else line
+            seen = set(_logical_entries(grouped.get(name, [])))
+            for entry in _logical_entries(extra[name]):
+                if entry in seen:
+                    label = entry[0][6:] if entry[0].startswith('    - ') else entry[0]
                     raise ValueError(f'Duplicate changelog line in {name}: {label}')
-                grouped.setdefault(name, []).append(line)
-                seen.add(line)
+                grouped.setdefault(name, []).extend(entry)
+                seen.add(entry)
             if name not in order:
                 order.append(name)
     return lines[0], _render_categories(order, grouped)
@@ -396,22 +458,21 @@ def _merge_section_body(section, notes):
 
 def _section_slice(text):
     """The newest section, and the unchanged bytes from the next separator on."""
-    dash = '-' * 99
-    first = text.find(dash)
-    if first < 0:
+    if _LINE_SEPARATOR.match(text) is None:
         raise ValueError('Changelog must begin with the Factorio 99-dash separator')
-    second = text.find(dash, first + len(dash))
-    if second < 0:
+    second = _LINE_SEPARATOR.search(text, _LINE_SEPARATOR.match(text).end())
+    if second is None:
         return text, ''
-    return text[:second], text[second:]
+    return text[:second.start()], text[second.start():]
 
 
 def _replace_pending_date(head, day):
     """Replace the newest section's Date line. Every other byte in `head` stays."""
-    match = re.search(r'^Date: .*$', head, re.MULTILINE)
+    # Do not let `.` consume a carriage return, or a CRLF date line becomes LF.
+    match = re.search(r'(?m)^Date:[^\r\n]*', head)
     if match:
         return head[:match.start()] + f'Date: {day}' + head[match.end():]
-    version = re.search(r'^Version: .*$', head, re.MULTILINE)
+    version = re.search(r'(?m)^Version:[^\r\n]*', head)
     if version is None:
         raise ValueError('Published changelog must start with a version')
     newline = head.find('\n', version.end())
@@ -433,7 +494,7 @@ def stamp_current_section(text, notes, day):
     normalized = _as_lf(head)
     section = normalized[len(SEPARATOR):] if normalized.startswith(SEPARATOR) else normalized
     version_line, body = _merge_section_body(section, notes)
-    if head.endswith('\n\n') and not body.endswith('\n\n'):
+    if _as_lf(head).endswith('\n\n') and not body.endswith('\n\n'):
         body += '\n'
     return SEPARATOR + version_line + '\n' + f'Date: {day}\n' + body + older
 
@@ -443,6 +504,7 @@ def finalize(root, day=None, source=None, now=None, layout=None):
     layout = layout or LAYOUT
     root = Path(root)
     info = read_info(root, layout)
+    explicit_day = day is not None
     day = pacific_today(now, layout['timezone']) if day is None else date.fromisoformat(day).isoformat()
     path = root / layout['changelog']
     text = _read_kept(path)
@@ -451,9 +513,16 @@ def finalize(root, day=None, source=None, now=None, layout=None):
     notes, history = load_pending(root, source, layout)
     fragment_files(notes_dir(root, layout))  # Reject a symlink note directory before writing.
     if source is None and notes is None and normalized.startswith(header):
-        # A retry copies a prepared YYYY-MM-DD into info.json and does not pick a new day.
-        # Any other date text stays in the changelog. A stale info.json date is removed so packaging agrees.
-        section = normalized[len(header):].split(SEPARATOR)[0]
+        if explicit_day:
+            # `--date` wins over a date already written on the pending section.
+            _replace_text(path, stamp_current_section(text, None, day))
+            write_info_date(root, day, layout)
+            clear_fragments(root, layout)
+            return
+        # A retry with no explicit day copies a prepared YYYY-MM-DD into info.json
+        # and does not pick a new day. Any other date text stays in the changelog.
+        # A stale info.json date is removed so packaging agrees.
+        section, _separator, _older = _split_on_separator(normalized[len(header):])
         stamped = _section_day(section)
         if _copyable_day(stamped):
             write_info_date(root, stamped, layout)

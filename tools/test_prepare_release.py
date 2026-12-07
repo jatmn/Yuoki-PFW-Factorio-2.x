@@ -534,9 +534,10 @@ class ReleaseDateStamp(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         info = json.loads((root / 'info.json').read_text())
         text = (root / 'changelog.txt').read_bytes().decode('utf-8')
+        # The pending 0.5.1 date changes on a release-branch refresh. Published
+        # sections stay. require_stable_dates checks the pending date agrees
+        # with info.json without pinning either value.
         require_stable_dates(info, text)
-        self.assertEqual(info['date'], '2026-10-09')
-        self.assertIn('Version: 0.5.1\nDate: 2026-10-09\n', text)
         self.assertIn('Version: 0.5.0\nDate: 2026-10-09\n', text)
         self.assertIn('Version: 0.4.15\nDate: 2016-10-23\n', text)
         self.assertIn('still unfinished, but now aviable', text)
@@ -587,21 +588,137 @@ class ReleaseDateStamp(unittest.TestCase):
         self.assertNotIn(b'2016-10-23', pending)
 
     def test_stamping_the_committed_changelog_changes_only_the_pending_date(self):
-        from release_metadata import stamp_current_section
-        original = (Path(__file__).resolve().parents[1] / 'changelog.txt').read_bytes()
-        dash = b'-' * 99
-        second = original.find(dash, original.find(dash) + len(dash))
-        older = original[second:]
-        stamped = stamp_current_section(original.decode('utf-8'), None, '2026-12-07').encode()
+        from release_metadata import _section_slice, stamp_current_section
+        original = (Path(__file__).resolve().parents[1] / 'changelog.txt').read_text()
+        _head, older = _section_slice(original)
+        stamped = stamp_current_section(original, None, '2031-02-03')
         self.assertTrue(stamped.endswith(older))
-        pending = stamped[:-len(older)].decode()
-        self.assertIn('Version: 0.5.1\nDate: 2026-12-07\n', pending)
+        pending = stamped[:-len(older)] if older else stamped
+        self.assertIn('Version: 0.5.1\nDate: 2031-02-03\n', pending)
         self.assertNotIn('Date: 2026-10-09', pending)
         self.assertIn('Replace the MKE-C3D-Sirus', pending)
-        self.assertIn(b'Version: 0.5.0\r\nDate: 2026-10-09\r\n' if b'\r\nVersion: 0.5.0' in older
-                      else b'Version: 0.5.0\nDate: 2026-10-09\n', older)
-        self.assertIn(b'Date: 2016-10-23', older)
-        self.assertIn(b'still unfinished, but now aviable', older)
+        self.assertIn('Version: 0.5.0\nDate: 2026-10-09\n', older.replace('\r\n', '\n'))
+        self.assertIn('Date: 2016-10-23', older)
+        self.assertIn('still unfinished, but now aviable', older)
+
+    def test_explicit_date_overrides_a_prepared_section_without_notes(self):
+        finalize(self.root, '2026-11-04', self.source)
+        kept = (self.root / 'changelog.txt').read_text()
+        finalize(self.root)
+        self.assertEqual((self.root / 'changelog.txt').read_text(), kept)
+        self.assertEqual(json.loads((self.root / 'info.json').read_text())['date'], '2026-11-04')
+        finalize(self.root, '2026-12-01')
+        pending, older = self.pending_and_history()
+        self.assertIn('Date: 2026-12-01\n', pending)
+        self.assertNotIn('Date: 2026-11-04', pending)
+        self.assertEqual(older, 'Date: 2020-01-15\n  Info:\n    - First release.\n')
+        self.assertEqual(json.loads((self.root / 'info.json').read_text())['date'], '2026-12-01')
+
+    def test_separator_like_entry_is_not_a_section_boundary(self):
+        from release_metadata import require_stable_dates as check_dates
+        from release_metadata import stamp_current_section
+        divider = '    - A divider: ' + ('-' * 99) + '\n'
+        older = SEPARATOR + 'Version: 0.1.0\nDate: 2020-01-15\n  Info:\n    - First release.\n'
+        current = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-10-09\n  Changes:\n'
+                   + divider + '    - Keep this entry too.\n' + older)
+        stamped = stamp_current_section(current, '  Bugfixes:\n    - Added from a fragment.\n', '2026-12-07')
+        self.assertIn(divider, stamped)
+        self.assertIn('    - Keep this entry too.\n', stamped)
+        self.assertIn('    - Added from a fragment.\n', stamped)
+        self.assertTrue(stamped.endswith(older))
+        info = {'name': 'yi_pfw', 'version': '0.1.1', 'date': '2026-12-07'}
+        check_dates(info, stamped)
+        self.history = current
+        self.write_release('0.1.1', info_date='2026-10-09')
+        self.source = self.note_source('  Bugfixes:\n    - Added from a fragment.\n')
+        (self.root / 'changelog.txt').write_text(current)
+        (self.source / 'changelog.txt').write_text(current)
+        finalize(self.root, '2026-12-07', self.source)
+        written = (self.root / 'changelog.txt').read_text()
+        self.assertIn(divider, written)
+        self.assertIn('    - Keep this entry too.\n', written)
+        self.assertTrue(written.endswith(older))
+
+    def test_shared_continuation_is_not_a_duplicate_entry(self):
+        from changelog import collect
+        shared = '      in the War Material Factory.\n'
+        first = self.root / 'one.txt'
+        second = self.root / 'two.txt'
+        first.write_text('  Changes:\n    - First recipe.\n' + shared)
+        second.write_text('  Changes:\n    - Second recipe.\n' + shared)
+        text = collect([first, second])
+        self.assertIn('    - First recipe.\n', text)
+        self.assertIn('    - Second recipe.\n', text)
+        self.assertEqual(text.count(shared), 2)
+        first.write_text('  Changes:\n    - Same recipe.\n' + shared)
+        second.write_text('  Changes:\n    - Same recipe.\n' + shared)
+        with self.assertRaises(ValueError):
+            collect([first, second])
+        from release_metadata import stamp_current_section
+        current = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-10-09\n  Changes:\n'
+                   '    - First recipe.\n' + shared
+                   + SEPARATOR + 'Version: 0.1.0\nDate: 2020-01-15\n  Info:\n    - Old.\n')
+        stamped = stamp_current_section(
+            current, '  Changes:\n    - Second recipe.\n' + shared, '2026-12-07')
+        self.assertEqual(stamped.count(shared), 2)
+        self.assertIn('    - Second recipe.\n', stamped)
+
+    def test_crlf_pending_section_keeps_its_line_endings(self):
+        from release_metadata import stamp_current_section
+        older = (SEPARATOR + 'Version: 0.1.0\nDate: 2016-10-23\n  Info:\n    - Old.\n').replace('\n', '\r\n')
+        head = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-10-09\n  Changes:\n'
+                '    - Existing note.\n\n').replace('\n', '\r\n')
+        stamped = stamp_current_section(head + older, None, '2026-12-07')
+        self.assertTrue(stamped.endswith(older))
+        pending = stamped[:-len(older)]
+        self.assertIn('Date: 2026-12-07\r\n', pending)
+        self.assertIn('    - Existing note.\r\n', pending)
+        self.assertTrue(pending.endswith('\r\n\r\n'))
+        folded = stamp_current_section(head + older, '  Bugfixes:\n    - Added.\n', '2026-12-07')
+        self.assertTrue(folded.endswith(older))
+        self.assertIn('    - Existing note.\n', folded)
+        self.assertIn('    - Added.\n', folded)
+        self.assertIn('\n\n' + older, folded)
+        bare = head.replace('Date: 2026-10-09', 'Date:2026-10-09')
+        replaced = stamp_current_section(bare + older, None, '2026-12-07')
+        self.assertEqual(replaced[:-len(older)].count('Date:'), 1)
+        self.assertIn('Date: 2026-12-07\r\n', replaced)
+
+    def test_dangling_unreleased_symlink_is_rejected(self):
+        from release_metadata import fragment_files
+        link = self.root / 'changelog' / 'unreleased'
+        link.parent.mkdir()
+        link.symlink_to(self.root / 'missing-notes')
+        with self.assertRaisesRegex(ValueError, 'changelog/unreleased must be a directory'):
+            fragment_files(link)
+
+    def test_stale_release_branch_skips_finalize_without_failing(self):
+        workflow = (Path(__file__).resolve().parents[1] /
+                    '.github/workflows/release-please.yml').read_text()
+        step = workflow.split('      - name: Finalize player notes on the verified release branch\n', 1)[1]
+        step = step.split('\n      - name:', 1)[0]
+        self.assertIn('if ! git merge-base --is-ancestor "$GITHUB_SHA" "$head"; then', step)
+        self.assertNotRegex(step, r'(?m)^          git merge-base --is-ancestor')
+        docs = (Path(__file__).resolve().parents[1] / 'docs/releases.md').read_text()
+        self.assertIn('branch onto that main commit', docs)
+        guard = step.split('if ! git merge-base --is-ancestor "$GITHUB_SHA" "$head"; then\n', 1)[1]
+        guard = 'if ! git merge-base --is-ancestor "$GITHUB_SHA" "$head"; then\n' + guard.split('\n          fi\n', 1)[0] + '\nfi\n'
+        git_dir = self.root / 'bin'
+        git_dir.mkdir()
+        git = git_dir / 'git'
+        git.write_text('#!/bin/sh\nexit "$GIT_EXIT"\n')
+        git.chmod(0o755)
+        env = {**os.environ, 'PATH': str(git_dir) + os.pathsep + os.environ['PATH'],
+               'GITHUB_SHA': 'a' * 40, 'head': 'b' * 40, 'number': '11', 'GIT_EXIT': '1'}
+        stale = subprocess.run(['bash', '-e', '-c', guard], capture_output=True, text=True, env=env)
+        self.assertEqual(stale.returncode, 0, stale.stderr)
+        self.assertIn('not based on this main commit', stale.stdout)
+        env['GIT_EXIT'] = '0'
+        fresh = subprocess.run(['bash', '-e', '-c', guard + 'echo continued\n'],
+                               capture_output=True, text=True, env=env)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn('continued', fresh.stdout)
+        self.assertNotIn('not based on this main commit', fresh.stdout)
 
 
 if __name__ == '__main__':

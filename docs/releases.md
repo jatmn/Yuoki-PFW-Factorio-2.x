@@ -55,7 +55,11 @@ release notes use only that newest section.
    lines to it. A later version prepends a new section. A release with no
    fragments and no committed notes gets a “No player-facing changes” entry.
    Inspect the draft release PR. The pending date there replaces the previous
-   pending date. Older sections do not change.
+   pending date. Older sections do not change. A push that Release Please does
+   not apply to the open release PR, such as a docs-only commit while that
+   branch stays on an older main commit, leaves the PR as it is. Fragments and
+   the pending date are stamped on the next refresh that moves the release
+   branch onto that main commit.
 3. Mark the release PR ready, review checks and merge when ready to publish.
    Keep Release Please's branch, title/body structure and autorelease labels.
 4. The workflow creates an unpublished GitHub draft, checks out the exact
@@ -135,10 +139,14 @@ during recovery.
    replace the file with `{}`. If 0.5.1 was published and 0.5.2 failed, replace
    it with `{".": "0.5.1"}`. Determine that previous version from the published
    GitHub release and its tag, not from the advanced manifest or `info.json`.
-   Leave `info.json`, `.github/version.txt` and `changelog.txt` at the failed
-   version for now. Do not hand-edit released sections. Step 5's prepare step
-   writes the replacement section from fragments when the new proposal is a
-   newer version.
+   Leave `info.json` and `.github/version.txt` at the failed version for now.
+   Do not edit published changelog sections. The failed version's own section
+   was never published. Delete that unpublished section in this corrective PR
+   so a higher replacement version does not ship it as history. The prepare
+   step prepends a new section above whatever `changelog.txt` already contains;
+   it does not delete a failed section. Put the notes that should ship in
+   `changelog/unreleased/*.txt` on `main`. The workflow reads fragments from
+   `main`, not from the release PR.
    Use a `fix:` corrective PR title and review
    and merge the correction. Leave the failed draft in place during this step:
    the normal workflow is expected to stop at its unpublished-draft guard.
@@ -159,12 +167,21 @@ during recovery.
    Please propose a new draft PR from the previous published boundary, or the
    original bootstrap boundary for the first release. Inspect the replacement
    PR's calculated version. For example, after published 0.5.1 and failed 0.5.2,
-   a new `feat:` can make the replacement 0.6.0. Before merging, add
-   `changelog/unreleased/*.txt` fragments for the unreleased player notes. The
-   prepare step writes the newest section at that version and stamps the
-   configured-timezone day. Do not hand-edit `changelog.txt`. Verify that the
-   PR's manifest, `info.json`, version file and changelog agree; rerun release
-   preparation on the PR checkout.
+   a new `feat:` can make the replacement 0.6.0. The fragments from step 3
+   must already be on `main`. When the proposed version is newer than
+   `changelog.txt`, the prepare step prepends that version, stamps the
+   configured-timezone day, and removes the fragments. When the proposed
+   version is still the newest committed section, it stamps that section in
+   place and appends fragment lines to it. Published sections stay as they
+   are. Verify the PR's manifest, `info.json`, version file and changelog
+   agree. On a release PR checkout, assemble notes before building:
+
+   ```sh
+   python3 tools/release_metadata.py --notes-from /path/to/main
+   python3 tools/prepare_release.py --tag v0.6.0
+   ```
+
+   `prepare_release.py` alone rejects a checkout that still has fragments.
    Recheck this agreement after further normal merges update the proposal.
    Mark ready and merge only when the correction is ready.
    That new release PR merge supplies the new immutable packaging commit.
@@ -175,12 +192,15 @@ tag is removed by this procedure. The [GitHub CLI release-delete documentation](
 describes the optional tag cleanup.
 
 Local release preparation, on a release PR checkout where the manifest already
-contains the proposed version:
+contains the proposed version and fragments have already been assembled:
 
 ```sh
 python3 tools/test_prepare_release.py
 python3 tools/prepare_release.py --tag v0.5.1
 ```
+
+To assemble first, from that checkout, pass the main worktree that holds the
+fragments: `python3 tools/release_metadata.py --notes-from /path/to/main`.
 
 The `tools/package.py` / `tools/validate_package.py` commands
 build development ZIPs without requiring a merged release manifest.
