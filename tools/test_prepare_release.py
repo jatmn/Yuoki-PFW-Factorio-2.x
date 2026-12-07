@@ -588,18 +588,24 @@ class ReleaseDateStamp(unittest.TestCase):
         self.assertNotIn(b'2016-10-23', pending)
 
     def test_stamping_the_committed_changelog_changes_only_the_pending_date(self):
+        import re
         from release_metadata import _section_slice, stamp_current_section
+        # The newest section's version is pending and changes when the next
+        # release prepends one, or when abandonment deletes an unpublished
+        # section. Published history stays in the untouched suffix.
         original = (Path(__file__).resolve().parents[1] / 'changelog.txt').read_text()
-        _head, older = _section_slice(original)
-        stamped = stamp_current_section(original, None, '2031-02-03')
+        head, older = _section_slice(original)
+        day = '2031-02-03'
+        stamped = stamp_current_section(original, None, day)
         self.assertTrue(stamped.endswith(older))
         pending = stamped[:-len(older)] if older else stamped
-        self.assertIn('Version: 0.5.1\nDate: 2031-02-03\n', pending)
-        self.assertNotIn('Date: 2026-10-09', pending)
-        self.assertIn('Replace the MKE-C3D-Sirus', pending)
-        self.assertIn('Version: 0.5.0\nDate: 2026-10-09\n', older.replace('\r\n', '\n'))
-        self.assertIn('Date: 2016-10-23', older)
-        self.assertIn('still unfinished, but now aviable', older)
+        match = re.search(r'(?m)^Date:[^\r\n]*', head)
+        self.assertIsNotNone(match)
+        self.assertNotEqual(match.group(0), f'Date: {day}')
+        self.assertEqual(pending, head[:match.start()] + f'Date: {day}' + head[match.end():])
+        version = re.search(r'(?m)^Version:[^\r\n]*', head)
+        self.assertIsNotNone(version)
+        self.assertIn(version.group(0), pending)
 
     def test_explicit_date_overrides_a_prepared_section_without_notes(self):
         finalize(self.root, '2026-11-04', self.source)
