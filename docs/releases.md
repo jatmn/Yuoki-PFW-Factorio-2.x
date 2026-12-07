@@ -59,14 +59,14 @@ release notes use only that newest section.
    not apply to the open release PR, such as a docs-only commit while that
    branch stays on an older main commit, leaves the PR as it is. Fragments and
    the pending date are stamped on the next refresh that moves the release
-   branch onto that main commit. Before merging, confirm `main` has no
-   `changelog/unreleased/*.txt` fragments that the release
-   branch does not already contain. A skipped finalize leaves those files on
-   `main`. Merging then puts them on the release commit, and
-   `prepare_release.py` rejects that immutable commit. Wait for a refresh that
-   moves the release branch, or
-   assemble on the release PR checkout with `--notes-from` and commit that
-   result first.
+   branch onto that main commit. If finalize skipped because the release
+   branch is behind `main`, wait for a Release Please refresh (or a manual
+   dispatch) that moves `release-please--branches--main` onto the `main`
+   commit carrying the fragments, or merge `main` into the release branch
+   first, so finalize records the fragment deletions on the release PR.
+   `main` must not still have unreleased `.txt` fragments when the release
+   PR merges. Finalize deletes those files on the release branch, so that
+   branch does not already contain them.
 3. Mark the release PR ready, review checks and merge when ready to publish.
    Keep Release Please's branch, title/body structure and autorelease labels.
 4. The workflow creates an unpublished GitHub draft, checks out the exact
@@ -209,8 +209,10 @@ python3 tools/test_prepare_release.py
 python3 tools/prepare_release.py --tag v0.5.1
 ```
 
-To assemble first, from that checkout, pass the main worktree that holds the
-fragments: `python3 tools/release_metadata.py --notes-from /path/to/main`.
+To assemble first, run `--notes-from` only on a release checkout that already
+includes `main` (merge `main` first). From that checkout, pass the main
+worktree that holds the fragments:
+`python3 tools/release_metadata.py --notes-from /path/to/main`.
 
 The `tools/package.py` / `tools/validate_package.py` commands
 build development ZIPs without requiring a merged release manifest.
