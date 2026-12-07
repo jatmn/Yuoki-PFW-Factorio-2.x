@@ -720,6 +720,51 @@ class ReleaseDateStamp(unittest.TestCase):
         self.assertIn('continued', fresh.stdout)
         self.assertNotIn('not based on this main commit', fresh.stdout)
 
+    def test_abandonment_rolls_version_and_date_back_with_the_section(self):
+        published = SEPARATOR + 'Version: 0.5.1\nDate: 2026-10-09\n  Info:\n    - Published.\n'
+        docs = (Path(__file__).resolve().parents[1] / 'docs/releases.md').read_text()
+        self.assertIn('newest section that remains', docs)
+        self.assertIn('does not already contain', docs)
+        self.history = published
+        self.write_release('0.5.2', info_date='2026-12-01')
+        (self.root / 'changelog.txt').write_text(published)
+        with self.assertRaisesRegex(ValueError, 'info.json date does not match the newest changelog section'):
+            require_stable_dates(json.loads((self.root / 'info.json').read_text()),
+                                 (self.root / 'changelog.txt').read_text())
+        self.write_release('0.5.1', info_date='2026-10-09')
+        require_stable_dates(json.loads((self.root / 'info.json').read_text()),
+                             (self.root / 'changelog.txt').read_text())
+        self.assertEqual((self.root / '.github/version.txt').read_text().strip(), '0.5.1')
+        first = SEPARATOR + 'Version: 0.5.0\nDate: 2026-10-09\n  Info:\n    - First release.\n'
+        self.history = first
+        self.write_release('0.5.0', info_date='2026-10-09')
+        (self.root / '.github/.release-please-manifest.json').write_text('{}\n')
+        require_stable_dates(json.loads((self.root / 'info.json').read_text()), first)
+        self.assertEqual((self.root / '.github/version.txt').read_text().strip(), '0.5.0')
+        self.history = published
+        source = self.note_source('  Bugfixes:\n    - Corrected note.\n')
+        (source / 'info.json').write_text(json.dumps({
+            'name': 'yi_pfw', 'version': '0.5.1', 'title': 'Example',
+            'author': 'tester', 'date': '2026-10-09',
+        }) + '\n')
+        split = self.root / 'split-main'
+        shutil.copytree(source, split)
+        (split / 'info.json').write_text(json.dumps({
+            'name': 'yi_pfw', 'version': '0.5.2', 'title': 'Example',
+            'author': 'tester', 'date': '2026-12-01',
+        }) + '\n')
+        self.write_release('0.6.0')
+        with self.assertRaisesRegex(ValueError, 'Newest changelog section must match the release version'):
+            finalize(self.root, '2026-12-07', split)
+        self.assertNotIn('Version: 0.6.0\n', (self.root / 'changelog.txt').read_text())
+        finalize(self.root, '2026-12-07', source)
+        text = (self.root / 'changelog.txt').read_text()
+        self.assertTrue(text.startswith(SEPARATOR + 'Version: 0.6.0\nDate: 2026-12-07\n'))
+        self.assertIn('    - Corrected note.\n', text)
+        self.assertIn(published, text)
+        self.assertEqual(json.loads((self.root / 'info.json').read_text())['date'], '2026-12-07')
+        self.assertEqual(json.loads((self.root / 'info.json').read_text())['version'], '0.6.0')
+
 
 if __name__ == '__main__':
     unittest.main()
