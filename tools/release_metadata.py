@@ -24,11 +24,13 @@ changelog/unreleased/README.md and .gitkeep are placeholders, not player notes.
 A newer version still prepends a section, matching Yuoki Engines.
 """
 import argparse
+from collections import namedtuple
 from datetime import date, datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -37,8 +39,12 @@ from changelog import collect, validate_latest_section, version_parts
 
 ROOT = Path(__file__).resolve().parents[1]
 SEPARATOR = '-' * 99 + '\n'
+_GitRun = namedtuple('_GitRun', ('args', 'returncode', 'stdout', 'stderr'))
+_TAG_REF_RE = re.compile(r'^refs/tags/[^\s]+$')
 PENDING = SEPARATOR + 'Version: Unreleased\n'
 # Release Please's simple manifest layout. A copied repo can replace these.
+_GIT_REMOTE_TIMEOUT = 30
+
 DEFAULT_CONFIG = {
     'timezone': 'America/Los_Angeles',
     'info': 'info.json',
@@ -136,31 +142,57 @@ def _split_on_separator(text, start=0):
     return text[start:match.start()], text[match.start():end], text[end:]
 
 
+def _date_line_header(line):
+    """True when `line` is a Factorio changelog `Date:` header."""
+    return line.startswith('Date:')
+
+
 def _date_line_value(line):
     """The text after a `Date:` header, or None when `line` is not one.
 
-    Factorio writes `Date: value`. A header without the space is the same line,
-    so a refresh replaces it instead of adding a second header.
+    Factorio documents `Date: value` with a space after the colon. An unspaced
+    `Date:value` form is accepted only so a refresh can replace an existing local
+    line without adding a second header. A blank or spaces-only value counts as
+    missing, but the header is still recognized.
     """
-    if not line.startswith('Date:'):
+    if not _date_line_header(line):
         return None
-    return line[5:].lstrip(' ')
+    value = line[5:].lstrip(' ')
+    return value if value.strip() else None
 
 
 def split_notes(text):
     if not text.startswith(PENDING):
         return None, text
     notes, separator, history = _split_on_separator(text, len(PENDING))
-    if any(_date_line_value(line) is not None for line in notes.splitlines()):
+    if any(_date_line_header(line) for line in notes.splitlines()):
         raise ValueError('Unreleased notes must not have a date')
     return notes, separator + history
+
+
+def _history_version(value):
+    """A published version tuple, including this repository's zero-padded components.
+
+    1.1.03 is historical text. It is not a version info.json can record, and it is
+    not rewritten. The newest section still has to be a canonical version.
+    """
+    try:
+        return version_parts(value)
+    except ValueError:
+        if not isinstance(value, str) or not re.fullmatch(r'\d+\.\d+\.\d+', value):
+            raise ValueError('Expected a three-component numeric version') from None
+        parts = tuple(int(part) for part in value.split('.'))
+        if max(parts) > 65535 or parts == (0, 0, 0):
+            raise ValueError('Version is outside Factorio limits')
+        return parts
 
 
 def validate_notes(text, expected):
     """Check the documented Factorio changelog grammar, including numbered history.
 
-    One entry is the bullet plus its continuation lines. Two entries may share a
-    wrapped line. A repeated whole entry is rejected. A category needs an entry.
+    The newest section is strict. Older sections keep published text this
+    repository already shipped, including zero-padded versions such as 1.1.03
+    and bullets that end with a space. Those lines are not rewritten.
     """
     normalized = _as_lf(text)
     if not normalized.startswith(SEPARATOR):
@@ -176,61 +208,70 @@ def validate_notes(text, expected):
     if not sections:
         raise ValueError('Changelog needs 99-dash section separators')
     previous = None
-    for section in sections:
+    for index, section in enumerate(sections):
+        legacy = index > 0
         lines = section.splitlines()
         if not lines or not lines[0].startswith('Version: '):
             raise ValueError('A version must immediately follow each separator')
-        version = version_parts(lines.pop(0)[9:])
+        version_text = lines.pop(0)[9:]
+        version = _history_version(version_text) if legacy else version_parts(version_text)
         if previous is None and version != version_parts(expected):
             raise ValueError('Changelog top version does not match info.json')
         if previous is not None and version >= previous:
             raise ValueError('Changelog versions must be unique and newest first')
         previous = version
         category, has_entry, has_date, entries_seen = None, False, False, set()
-        current = None
+        pending, saw_entry = [], False
 
-        def close_entry():
-            # One logical entry is the bullet plus its continuation lines. Two
-            # entries may share a wrapped continuation without being duplicates.
-            nonlocal current
-            if current is None:
+        def _remember_entry():
+            """One entry is the bullet plus its continuations, matching collect()."""
+            nonlocal saw_entry
+            if not pending:
                 return
-            key = (category, tuple(current))
+            key = (category, tuple(pending))
             if key in entries_seen:
                 raise ValueError('Duplicate changelog entry')
             entries_seen.add(key)
-            current = None
+            pending.clear()
+            saw_entry = True
 
         for line in lines:
-            if '\t' in line or line.rstrip() != line:
-                raise ValueError('Changelog contains tabs or trailing whitespace')
             if not line:
                 continue
-            if line.startswith('Date: '):
-                close_entry()
+            if _date_line_header(line):
+                # Factorio accepts Date:2026-12-07 as well as Date: 2026-12-07.
+                # A refresh replaces either form instead of adding a second header.
+                # Blank headers (Date:, Date:   ) are cleaned on local retry, not whitespace errors.
+                _remember_entry()
                 if has_date:
                     raise ValueError('Duplicate changelog date')
                 has_date = True
+                if _date_line_value(line) is None:
+                    if '\t' in line[5:]:
+                        raise ValueError('Changelog contains tabs or trailing whitespace')
+                    continue
+                if '\t' in line or (not legacy and line.rstrip() != line):
+                    raise ValueError('Changelog contains tabs or trailing whitespace')
+                continue
+            if '\t' in line or (not legacy and line.rstrip() != line):
+                raise ValueError('Changelog contains tabs or trailing whitespace')
             elif re.fullmatch(r'  \S.*:', line):
-                close_entry()
-                if category is not None and not has_entry:
-                    raise ValueError('Changelog category has no entry')
+                _remember_entry()
                 category, has_entry = line[2:-1], False
-            elif line.startswith('    - '):
-                if category is None:
+            elif line.startswith('    - ') or line.startswith('      '):
+                if category is None or (line.startswith('      ') and not has_entry):
                     raise ValueError('Changelog entry lacks a category or preceding entry')
-                close_entry()
-                current = [line]
+                if line.startswith('    - '):
+                    if not legacy and not line[6:].strip():
+                        raise ValueError('Changelog entry is empty')
+                    _remember_entry()
+                pending.append(line)
                 has_entry = True
-            elif line.startswith('      '):
-                if category is None or not has_entry or current is None:
-                    raise ValueError('Changelog entry lacks a category or preceding entry')
-                current.append(line)
             else:
                 raise ValueError('Invalid changelog line')
-        close_entry()
-        if category is not None and not has_entry:
-            raise ValueError('Changelog category has no entry')
+        _remember_entry()
+        if not legacy and not saw_entry:
+            raise ValueError('Newest changelog section must contain entries')
 
 
 def notes_dir(root, layout=None):
@@ -379,6 +420,8 @@ def _render_info(info, indent=2):
 
 def write_info_date(root, day, layout=None):
     """Set info.json's top-level date, keeping every other field. The key sits after version."""
+    if not _copyable_day(day):
+        raise ValueError('info.json date must be YYYY-MM-DD')
     layout = layout or LAYOUT
     path = root / layout['info']
     original = path.read_text()
@@ -415,29 +458,41 @@ def clear_info_date(root, layout=None):
 
 
 def require_stable_dates(info, text):
-    """A stable package's info.json date must agree with its newest changelog section.
+    """A stable package's newest changelog date must be publishable.
 
-    Every Date line in that section is checked. A header with no text, or only
-    spaces, is missing, the same as no header. A real YYYY-MM-DD must equal
-    info.json. An impossible YYYY-MM-DD is not a date. Other date text Factorio
-    accepts stays in the changelog and must not be paired with an info.json date.
-    A section with no date keeps that rule. Older sections are not rewritten or relinted.
+    The newest section needs a Date line. A YYYY-MM-DD value must be a real
+    calendar day and must equal info.json's date. Other date text Factorio
+    accepts, such as 06. 12. 2026, stays in the changelog and must not be
+    paired with an info.json date. Older sections are not rewritten or relinted.
     """
     normalized = _as_lf(text) if isinstance(text, str) else ''
     if not isinstance(text, str) or not normalized.startswith(SEPARATOR):
         raise ValueError('Changelog must begin with the Factorio 99-dash separator')
     section, _separator, _older = _split_on_separator(normalized[len(SEPARATOR):])
     dates = []
+    date_headers = 0
     for line in section.splitlines():
-        value = _date_line_value(line)
-        if not value:
-            # Date: and Date: followed only by spaces are missing, same as no header.
+        if not _date_line_header(line):
             continue
+        date_headers += 1
+        if date_headers > 1:
+            raise ValueError('Duplicate changelog date')
+        if not line.startswith('Date: '):
+            raise ValueError('Stable release date header must use "Date: " spacing')
+        value = _date_line_value(line)
+        if value is None:
+            continue
+        if line != line.rstrip() or '\t' in line:
+            raise ValueError('Changelog contains tabs or trailing whitespace')
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) and not _copyable_day(value):
             raise ValueError('Stable release date is not a real calendar day')
         dates.append(value)
-    stamped = dates[0] if dates else None
-    if _copyable_day(stamped):
+    if date_headers == 0 or not dates:
+        raise ValueError('Stable release newest changelog section has no date')
+    stamped = dates[0]
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', stamped):
+        if not _copyable_day(stamped):
+            raise ValueError('Stable release date is not a real calendar day')
         if info.get('date') != stamped:
             raise ValueError('info.json date does not match the newest changelog section')
     elif 'date' in info:
@@ -525,7 +580,7 @@ def _merge_section_body(section, notes):
     body_lines = []
     skipped_date = False
     for line in lines[1:]:
-        if not skipped_date and _date_line_value(line) is not None:
+        if not skipped_date and _date_line_header(line):
             skipped_date = True
             continue
         body_lines.append(line)
@@ -555,6 +610,29 @@ def _section_slice(text):
     return text[:second.start()], text[second.start():]
 
 
+def _reject_unspaced_date_headers(section):
+    """Stable packaging requires Factorio's spaced `Date: ` header form."""
+    for line in section.splitlines():
+        if not _date_line_header(line):
+            continue
+        if _date_line_value(line) is None:
+            continue
+        if not line.startswith('Date: '):
+            raise ValueError('Stable release date header must use "Date: " spacing')
+
+
+def _strip_blank_pending_date(head):
+    """Remove a blank `Date:` header from the newest section."""
+    match = re.search(r'(?m)^Date:[^\r\n]*(?:\r?\n)?', head)
+    if match is None:
+        return head
+    line_end = match.end()
+    line = head[match.start():line_end].splitlines()[0]
+    if _date_line_value(line) is not None:
+        return head
+    return head[:match.start()] + head[line_end:]
+
+
 def _replace_pending_date(head, day):
     """Replace the newest section's Date line. Every other byte in `head` stays."""
     # Do not let `.` consume a carriage return, or a CRLF date line becomes LF.
@@ -568,6 +646,17 @@ def _replace_pending_date(head, day):
     if newline < 0:
         return head + f'\nDate: {day}\n'
     return head[:newline + 1] + f'Date: {day}\n' + head[newline + 1:]
+
+
+def _commit_changelog_and_info(path, text, write_info):
+    """Replace the changelog, then update info.json. Restore the changelog if info.json fails."""
+    original = _read_kept(path)
+    _replace_text(path, text)
+    try:
+        write_info()
+    except Exception:
+        _replace_text(path, original)
+        raise
 
 
 def stamp_current_section(text, notes, day):
@@ -588,52 +677,168 @@ def stamp_current_section(text, notes, day):
     return SEPARATOR + version_line + '\n' + f'Date: {day}\n' + body + older
 
 
-def _release_tag_name(root, version):
-    """Tag for `version` from release-please config.
+def _commit_validated_notes(path, text, info, write_info, root, layout):
+    """Apply the package grammar before replacing either file or deleting fragments.
 
-    This repo sets include-component-in-tag to false, so the tag is v<version>,
-    the same form the release workflow publishes. A config that includes the
-    component uses <component>-v<version>.
+    A rejection leaves changelog.txt, info.json, and the note files as they were.
+    """
+    validate_notes(text, info['version'])
+    _replace_text(path, text)
+    write_info()
+    clear_fragments(root, layout)
+
+
+def _release_please_config_root(root):
+    """The checkout root whose Release Please config and tags define a release."""
+    root = Path(root)
+    top = _git(root, 'rev-parse', '--show-toplevel')
+    if top.returncode == 0 and top.stdout.strip():
+        return Path(top.stdout.strip())
+    return root
+
+
+def _release_please_package_key(root):
+    """Release Please ``packages`` key for a nested ``--root`` path."""
+    root = Path(root).resolve()
+    config_root = _release_please_config_root(root).resolve()
+    try:
+        rel = root.relative_to(config_root)
+    except ValueError:
+        return '.'
+    if not rel.parts:
+        return '.'
+    return rel.as_posix()
+
+
+def _git_metadata_on_path(path):
+    """True when `path` or a parent directory holds git metadata."""
+    current = Path(path).resolve()
+    while True:
+        git_entry = current / '.git'
+        if git_entry.is_symlink() or git_entry.exists():
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
+def release_tag(root, version):
+    """The tag Release Please would publish for `version`.
+
+    This repository's config sets include-component-in-tag to false, so a simple
+    release tag is v<version>, the same form as the release workflow. A package
+    entry inherits a missing include-component-in-tag flag from the top level.
+    Config is read from the enclosing checkout root so a nested ``--root`` still
+    matches release tags.
     """
     tag = f'v{version}'
-    config_path = Path(root) / '.github' / 'release-please-config.json'
+    config_path = _release_please_config_root(root) / '.github' / 'release-please-config.json'
     if not config_path.is_file():
         return tag
     config = json.loads(config_path.read_text())
     if not isinstance(config, dict):
         raise ValueError('release-please config must be a JSON object')
     packages = config.get('packages')
-    package = packages.get('.') if isinstance(packages, dict) else None
-    if not isinstance(package, dict) or package.get('include-component-in-tag') is not True:
+    package_key = _release_please_package_key(root)
+    package = packages.get(package_key) if isinstance(packages, dict) else None
+    if package is None and isinstance(packages, dict) and package_key != '.':
+        package = packages.get('.')
+    include = None
+    if isinstance(package, dict):
+        include = package.get('include-component-in-tag')
+    if include is None:
+        include = config.get('include-component-in-tag')
+    component = package.get('component') if isinstance(package, dict) else None
+    if include is False:
         return tag
-    component = package.get('component')
-    if not isinstance(component, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', component):
+    if include is not True:
+        # Release Please includes the component in the tag when one is set and the
+        # flag is omitted at both levels. Only an explicit false keeps v<version>.
+        if include is None and isinstance(component, str) and component.strip():
+            include = True
+        else:
+            return tag
+    if not isinstance(component, str) or not component.strip() or re.search(r'\s', component):
         raise ValueError('release-please include-component-in-tag needs a component name')
-    return f'{component}-v{version}'
+    tag_separator = config.get('tag-separator', '-')
+    if isinstance(package, dict):
+        package_separator = package.get('tag-separator')
+        if package_separator is not None:
+            tag_separator = package_separator
+    return f'{component.strip()}{tag_separator}v{version}'
 
 
-def _git(root, *args):
-    return subprocess.run(
-        ['git', '-C', str(root), *args],
-        capture_output=True, text=True,
-    )
+def _git(root, *args, timeout=None):
+    argv = ('git',) + args
+    if shutil.which('git') is None:
+        return _GitRun(argv, 127, '', 'git executable not found')
+    run_kw = {'cwd': root, 'capture_output': True, 'text': True, 'timeout': timeout}
+    if args == ('rev-parse', '--show-toplevel'):
+        try:
+            completed = subprocess.run(('git', 'rev-parse', '--show-toplevel'), **run_kw)
+        except subprocess.TimeoutExpired:
+            return _GitRun(('git', 'rev-parse', '--show-toplevel'), 124, '', 'git command timed out')
+        return _GitRun(completed.args, completed.returncode, completed.stdout, completed.stderr)
+    if args == ('remote',):
+        try:
+            completed = subprocess.run(('git', 'remote'), **run_kw)
+        except subprocess.TimeoutExpired:
+            return _GitRun(('git', 'remote'), 124, '', 'git command timed out')
+        return _GitRun(completed.args, completed.returncode, completed.stdout, completed.stderr)
+    if args == ('rev-parse', '--is-inside-work-tree'):
+        try:
+            completed = subprocess.run(('git', 'rev-parse', '--is-inside-work-tree'), **run_kw)
+        except subprocess.TimeoutExpired:
+            return _GitRun(('git', 'rev-parse', '--is-inside-work-tree'), 124, '', 'git command timed out')
+        return _GitRun(completed.args, completed.returncode, completed.stdout, completed.stderr)
+    if len(args) == 4 and args[:3] == ('show-ref', '--verify', '--quiet'):
+        ref = args[3]
+        if not _TAG_REF_RE.fullmatch(ref):
+            return _GitRun(argv, 128, '', 'invalid tag ref')
+        try:
+            completed = subprocess.run(('git', 'show-ref', '--verify', '--quiet', ref), **run_kw)
+        except subprocess.TimeoutExpired:
+            return _GitRun(('git', 'show-ref', '--verify', '--quiet', ref), 124, '', 'git command timed out')
+        return _GitRun(completed.args, completed.returncode, completed.stdout, completed.stderr)
+    if len(args) == 4 and args[:3] == ('ls-remote', '--exit-code', 'origin'):
+        ref = args[3]
+        if not _TAG_REF_RE.fullmatch(ref):
+            return _GitRun(argv, 128, '', 'invalid tag ref')
+        try:
+            completed = subprocess.run(('git', 'ls-remote', '--exit-code', 'origin', ref), **run_kw)
+        except subprocess.TimeoutExpired:
+            return _GitRun(('git', 'ls-remote', '--exit-code', 'origin', ref), 124, '', 'git command timed out')
+        return _GitRun(completed.args, completed.returncode, completed.stdout, completed.stderr)
+    return _GitRun(argv, 1, '', 'unsupported git invocation')
 
 
-def _assert_date_may_restamp(root, version):
-    """Refuse a local --date restamp once this version's release tag exists.
+def _origin_configured(root):
+    listed = _git(root, 'remote')
+    if listed.returncode != 0:
+        raise ValueError('Could not list git remotes')
+    return 'origin' in listed.stdout.split()
 
-    The release workflow never passes --date. A directory with no .git entry
-    has no tag to check. A checkout that has one but cannot be read refuses.
+
+def _refuse_released_restamp(root, version, *, require_git=True):
+    """Refuse to stamp a version that already has a release tag.
+
+    The release workflow never passes --date. A directory with no git metadata has
+    no tag to check unless an explicit ``--date`` restamp was requested.
+    A nested ``--root`` inside a work tree still sees local and remote tags.
     """
-    probe = _git(root, 'rev-parse', '--show-toplevel')
-    if probe.returncode != 0:
-        git_entry = Path(root) / '.git'
-        if git_entry.is_symlink() or git_entry.exists():
+    if shutil.which('git') is None:
+        if require_git or _git_metadata_on_path(root):
+            raise ValueError('git is required for a local --date restamp')
+        return
+    inside = _git(root, 'rev-parse', '--is-inside-work-tree')
+    if inside.returncode != 0:
+        if _git_metadata_on_path(root):
             raise ValueError('Could not read this checkout as a git work tree; --date cannot restamp')
         return
-    if Path(probe.stdout.strip()).resolve() != Path(root).resolve():
+    if inside.stdout.strip() != 'true':
         return
-    tag = _release_tag_name(root, version)
+    tag = release_tag(root, version)
     ref = f'refs/tags/{tag}'
     local = _git(root, 'show-ref', '--verify', '--quiet', ref)
     if local.returncode == 0:
@@ -642,22 +847,25 @@ def _assert_date_may_restamp(root, version):
         )
     if local.returncode != 1:
         raise ValueError(f'Could not check local release tag {tag}')
-    remotes = _git(root, 'remote')
-    if remotes.returncode != 0:
-        raise ValueError(f'Could not list git remotes while checking release tag {tag}')
-    if 'origin' not in remotes.stdout.split():
+    if not _origin_configured(root):
         return
-    remote = _git(root, 'ls-remote', '--exit-code', 'origin', ref)
+    remote = _git(root, 'ls-remote', '--exit-code', 'origin', ref, timeout=_GIT_REMOTE_TIMEOUT)
+    if remote.returncode == 124:
+        raise ValueError(f'Could not check origin for release tag {tag}')
     if remote.returncode == 2:
         return
-    if remote.returncode != 0:
+    if remote.returncode == 0:
+        for line in remote.stdout.splitlines():
+            found = line.split('\t', 1)[1] if '\t' in line else ''
+            if found == ref or found == ref + '^{}':
+                raise ValueError(
+                    f'Release tag {tag} exists on origin; --date cannot restamp a version that has been released'
+                )
         raise ValueError(f'Could not check origin for release tag {tag}')
-    for line in remote.stdout.splitlines():
-        found = line.split('\t', 1)[1] if '\t' in line else ''
-        if found == ref or found == ref + '^{}':
-            raise ValueError(
-                f'Release tag {tag} exists on origin; --date cannot restamp a version that has been released'
-            )
+    if (remote.returncode == 128
+            and 'does not appear to be a git repository' in remote.stderr
+            and not _origin_configured(root)):
+        return
     raise ValueError(f'Could not check origin for release tag {tag}')
 
 
@@ -667,9 +875,14 @@ def finalize(root, day=None, source=None, now=None, layout=None):
     root = Path(root)
     info = read_info(root, layout)
     explicit_day = day is not None
-    day = pacific_today(now, layout['timezone']) if day is None else date.fromisoformat(day).isoformat()
+    # fromisoformat accepts ISO week dates and YYYYMMDD, then isoformat rewrites
+    # them. 2026-W01-1 would otherwise become 2025-12-29.
+    if day is None:
+        day = pacific_today(now, layout['timezone'])
+    elif not _copyable_day(day):
+        raise ValueError('Release day must be YYYY-MM-DD')
     if explicit_day:
-        _assert_date_may_restamp(root, info['version'])
+        _refuse_released_restamp(root, info['version'], require_git=True)
     path = root / layout['changelog']
     text = _read_kept(path)
     normalized = _as_lf(text)
@@ -679,39 +892,47 @@ def finalize(root, day=None, source=None, now=None, layout=None):
     if source is None and notes is None and normalized.startswith(header):
         if explicit_day:
             # `--date` wins over a date already written on the pending section.
-            _replace_text(path, stamp_current_section(text, None, day))
-            write_info_date(root, day, layout)
-            clear_fragments(root, layout)
+            _commit_validated_notes(
+                path, stamp_current_section(text, None, day), info,
+                lambda: write_info_date(root, day, layout), root, layout)
             return
         # A retry with no explicit day copies a prepared YYYY-MM-DD into info.json
         # and does not pick a new day. Any other date text stays in the changelog.
         # A stale info.json date is removed so packaging agrees. The changelog
-        # bytes stay, but they still have to pass before info.json or fragments change.
+        # bytes stay, but they still have to be publishable before info.json changes.
+        validate_notes(text, info['version'])
         section, _separator, _older = _split_on_separator(normalized[len(header):])
         stamped = _section_day(section)
-        validate_notes(normalized, info['version'])
+        _reject_unspaced_date_headers(section)
         if _copyable_day(stamped):
             write_info_date(root, stamped, layout)
         else:
-            clear_info_date(root, layout)
+            head, older = _section_slice(text)
+            cleaned = _strip_blank_pending_date(head)
+            if cleaned != head:
+                _commit_changelog_and_info(
+                    path, cleaned + older, lambda: clear_info_date(root, layout))
+            else:
+                clear_info_date(root, layout)
         clear_fragments(root, layout)
         return
     # PFW already committed the pending section (0.5.1). A refresh stamps that
     # section in place and folds fragments into it. Older section bytes stay put.
     # A newer release version still prepends, which is the shared Engines path below.
     if source is not None and _newest_version(history) == info['version']:
-        _replace_text(path, stamp_current_section(history, notes, day))
-        write_info_date(root, day, layout)
-        clear_fragments(root, layout)
+        _refuse_released_restamp(root, info['version'], require_git=False)
+        _commit_validated_notes(
+            path, stamp_current_section(history, notes, day), info,
+            lambda: write_info_date(root, day, layout), root, layout)
         return
     # An explicit source is authoritative, including when its last note was withdrawn.
     # `history` is every older section, unchanged. Only this newest section gets `day`.
     _assert_newer(info['version'], history, source, layout)
+    _refuse_released_restamp(root, info['version'], require_git=False)
     body = notes if notes and notes.strip() else '  Info:\n    - No player-facing changes.\n'
     result = header + f'Date: {day}\n' + body + history
-    _replace_text(path, result)
-    write_info_date(root, day, layout)
-    clear_fragments(root, layout)
+    _commit_validated_notes(
+        path, result, info, lambda: write_info_date(root, day, layout), root, layout)
 
 
 if __name__ == '__main__':
