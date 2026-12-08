@@ -1,6 +1,6 @@
 ---------------------------------------------------------------------------------------------------
 Version: 0.5.1
-Date: 2026-10-09
+Date: 2026-12-08
   Changes:
     - Replace the MKE-C3D-Sirus commodity and manufacture with direct export of one Yuoki Walker - T.R. for 100 Katalex, 250 Neotix and 5000 Trader Signs; reuse its parent icon.
     - Restore Nagshell Theocrafting Center construction for 250 Katalex, and Be Rich and Show this for four Nagshell centers plus 250 Katalex; retain existing machine statistics.
