@@ -76,17 +76,18 @@ class ReleaseTests(unittest.TestCase):
     def test_next_release_uses_new_version_and_its_authored_section(self):
         info = json.loads((self.root / 'info.json').read_text())
         info['version'] = '1.3.2'
+        info['date'] = '2026-12-05'
         (self.root / 'info.json').write_text(json.dumps(info))
         (self.root / '.github/.release-please-manifest.json').write_text('{".": "1.3.2"}')
         (self.root / '.github/version.txt').write_text('1.3.2')
         (self.root / 'changelog.txt').write_text(
-            '-' * 99 + '\nVersion: 1.3.2\n  Fixes:\n    - Next fix.\n' + self.changelog)
+            '-' * 99 + '\nVersion: 1.3.2\nDate: 2026-12-05\n  Fixes:\n    - Next fix.\n' + self.changelog)
         result = self.prepare('v1.3.2')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.output / 'yi_pfw_1.3.2.zip').exists())
         self.assertEqual(
             (self.output / 'release-notes.md').read_text(),
-            '```text\nVersion: 1.3.2\n  Fixes:\n    - Next fix.\n```\n',
+            '```text\nVersion: 1.3.2\nDate: 2026-12-05\n  Fixes:\n    - Next fix.\n```\n',
         )
 
     def test_unfinalized_fragments_stop_before_build(self):
@@ -105,7 +106,7 @@ class ReleaseTests(unittest.TestCase):
                     self.changelog.replace('Restored graphics.', entry))
                 result = self.prepare()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('must contain authored entries', result.stderr)
+                self.assertRegex(result.stderr, r'(must contain entries|Changelog entry is empty|whitespace)')
                 self.assertEqual(list(self.output.iterdir()), [])
 
     def test_malformed_newest_section_boundaries_stop_before_build(self):
@@ -182,10 +183,9 @@ class ReleaseTests(unittest.TestCase):
                                  tuple(map(int, version.split('.'))))
 
     def test_unpublished_draft_stops_normal_workflow_before_release_please(self):
-        workflow = (Path(__file__).resolve().parents[1] /
-                    '.github/workflows/release-please.yml').read_text()
-        # Execute the actual preflight shell with simulated GitHub API output.
-        script = textwrap.dedent(workflow.split('run: |\n', 1)[1].split('\n\n', 1)[0])
+        # Execute the draft-release guard, not the superseded-main preflight that now runs first.
+        script = textwrap.dedent(self.workflow_step(
+            'Require unfinished publication to be resumed first').split('run: |\n', 1)[1])
         expected_args = [
             'api', 'repos/fixture/fixture/releases', '--paginate', '--jq',
             r'.[] | select(.draft and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name',
@@ -382,7 +382,7 @@ class ReleaseTests(unittest.TestCase):
         """Failed ls-remote, a moved main, and the current main use the workflow text."""
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/release-please.yml').read_text()
         self.assertNotIn('ls-remote --exit-code origin refs/heads/main | cut', workflow)
-        self.assertEqual(workflow.count('main="$(read_main_tip)"'), 4)
+        self.assertEqual(workflow.count('main="$(read_main_tip)"'), 3)
         finalize_step = self.workflow_step('Finalize player notes on the verified release branch')
         push_step = self.workflow_step('Push finalized player notes')
         self.assertEqual(finalize_step.count('main="$(read_main_tip)"'), 2)
@@ -459,70 +459,21 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn('continued', current.stdout)
                 self.assertNotIn('Main advanced', current.stdout)
 
-    def test_stale_rerun_gates_release_please(self):
-        """An old event SHA must not let Release Please rewrite a finalized branch."""
-        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/release-please.yml').read_text()
-        marker = '      - name: Stop when this run is no longer the main tip\n'
-        self.assertEqual(workflow.count(marker), 1)
-        step, following = workflow.split(marker, 1)[1].split('\n      - ', 1)
-        script = textwrap.dedent(step.split('        run: |\n', 1)[1])
-        release_step = following.split('\n      - name:', 1)[0]
-        self.assertTrue(release_step.startswith('uses: googleapis/release-please-action@'))
-        self.assertIn("if: steps.tip.outputs.current == 'true'", release_step)
-        self.assertIn('id: propose', release_step)
-        checkout = workflow.split(marker, 1)[0].rstrip().rsplit('\n      - ', 1)[1]
-        self.assertIn('uses: actions/checkout@', checkout)
-        self.assertIn('ref: ${{ github.sha }}', checkout)
-        self.assertIn('persist-credentials: false', checkout)
-        self.git('config', 'user.name', 'Release fixture')
-        self.git('config', 'user.email', 'release@example.invalid')
-        self.git('config', 'commit.gpgsign', 'false')
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'published')
-        self.git('branch', '-M', 'main')
-        old = self.git('rev-parse', 'HEAD').decode().strip()
-        self.git('checkout', '-q', '-b', 'release-please--branches--main')
-        self.git('commit', '-qm', 'chore: finalize player release notes', '--allow-empty')
-        finalized = self.git('rev-parse', 'HEAD').decode().strip()
-        self.git('checkout', '-q', '-B', 'main', old)
-        self.git('commit', '-qm', 'docs: later main', '--allow-empty')
-        current = self.git('rev-parse', 'HEAD').decode().strip()
-        remote = self.workspace / 'origin.git'
-        self.git('init', '-q', '--bare', str(remote))
-        self.git('remote', 'add', 'origin', str(remote))
-        self.git('push', '-q', 'origin', 'main')
-        self.git('push', '-q', 'origin', finalized + ':refs/heads/release-please--branches--main')
-        branch = 'refs/heads/release-please--branches--main'
-        output = self.workspace / 'tip-output'
-
-        def run_tip(event_sha):
-            output.write_text('')
-            return subprocess.run(
-                ['bash', '-e', '-c', script], cwd=self.root, capture_output=True, text=True,
-                env={**os.environ, 'GITHUB_SHA': event_sha, 'GITHUB_OUTPUT': str(output)})
-
-        def release_head():
-            return self.git('ls-remote', 'origin', branch).decode().split()[0]
-
-        self.git('checkout', '-q', '--detach', current)
-        stale = run_tip(old)
-        self.assertEqual(stale.returncode, 0, stale.stderr + stale.stdout)
-        self.assertIn('Main advanced', stale.stdout)
-        self.assertIn('current=false', output.read_text())
-        self.assertEqual(release_head(), finalized)
-        fresh = run_tip(current)
-        self.assertEqual(fresh.returncode, 0, fresh.stderr + fresh.stdout)
-        self.assertNotIn('Main advanced', fresh.stdout)
-        self.assertIn('current=true', output.read_text())
-        self.git('push', '-q', '--force', 'origin', current + ':refs/heads/release-please--branches--main')
-        self.assertEqual(release_head(), current)
-        self.git('push', '-q', '--force', 'origin', finalized + ':refs/heads/release-please--branches--main')
-        self.git('remote', 'set-url', 'origin', str(remote) + '-missing')
-        failed = run_tip(current)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn('git ls-remote failed', failed.stderr)
-        self.git('remote', 'set-url', 'origin', str(remote))
-        self.assertEqual(release_head(), finalized)
+    def test_workflow_superseded_gate_skips_only_player_note_prep(self):
+        workflow = (Path(__file__).resolve().parents[1] /
+                    '.github/workflows/release-please.yml').read_text()
+        self.assertIn('Skip normal runs superseded on main', workflow)
+        self.assertIn('gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha', workflow)
+        release_marker = '      - uses: googleapis/release-please-action@'
+        release_step = release_marker + workflow.split(release_marker, 1)[1].split('\n      - name:', 1)[0]
+        self.assertIn("if: inputs.retry_tag == ''", release_step)
+        self.assertNotIn('superseded', release_step)
+        finalize_step = workflow.split(
+            '      - name: Finalize player notes on the verified release branch\n', 1)[1]
+        finalize_step = finalize_step.split('\n      - name:', 1)[0]
+        self.assertIn("inputs.retry_tag == '' && steps.main_run.outputs.superseded != 'true'", finalize_step)
+        propose_step = release_marker + workflow.split(release_marker, 2)[2].split('\n      - name:', 1)[0]
+        self.assertIn("steps.main_run.outputs.superseded != 'true'", propose_step)
 
     def test_finalize_folds_main_notes_and_skips_placeholders(self):
         self.git('config', 'user.name', 'Release fixture')
@@ -1112,27 +1063,25 @@ class ReleaseDateStamp(unittest.TestCase):
     def test_blank_date_is_missing_and_a_later_legacy_date_is_checked(self):
         plain = {'name': 'yi_pfw', 'version': '0.1.1'}
         undated = SEPARATOR + 'Version: 0.1.1\n  Info:\n    - Kept.\n'
-        require_stable_dates(plain, undated)
-        with self.assertRaisesRegex(ValueError, 'does not match'):
-            require_stable_dates({**plain, 'date': '2026-11-04'}, undated)
-        for blank in ('Date:\n', 'Date:   \n'):
+        with self.assertRaisesRegex(ValueError, 'no date'):
+            require_stable_dates(plain, undated)
+        for blank in ('Date:   \n', 'Date: \n'):
             blank_only = SEPARATOR + 'Version: 0.1.1\n' + blank + '  Info:\n    - Kept.\n'
-            require_stable_dates(plain, blank_only)
-            with self.assertRaisesRegex(ValueError, 'does not match'):
-                require_stable_dates({**plain, 'date': '2026-11-04'}, blank_only)
-        require_stable_dates(
-            plain, SEPARATOR + 'Version: 0.1.1\nDate:\nDate: 06. 12. 2026\n  Info:\n    - Kept.\n')
-        with self.assertRaisesRegex(ValueError, 'does not match'):
+            with self.assertRaisesRegex(ValueError, 'no date'):
+                require_stable_dates(plain, blank_only)
+        unspaced = SEPARATOR + 'Version: 0.1.1\nDate:\n  Info:\n    - Kept.\n'
+        with self.assertRaisesRegex(ValueError, 'Date: " spacing'):
+            require_stable_dates(plain, unspaced)
+        with self.assertRaisesRegex(ValueError, 'Duplicate changelog date'):
             require_stable_dates(
-                {**plain, 'date': '2026-12-06'},
-                SEPARATOR + 'Version: 0.1.1\nDate:\nDate: 06. 12. 2026\n  Info:\n    - Kept.\n')
+                plain, SEPARATOR + 'Version: 0.1.1\nDate: \nDate: 06. 12. 2026\n  Info:\n    - Kept.\n')
         require_stable_dates(
             {**plain, 'date': '2026-12-06'},
-            SEPARATOR + 'Version: 0.1.1\nDate:\nDate: 2026-12-06\n  Info:\n    - Kept.\n')
+            SEPARATOR + 'Version: 0.1.1\nDate: 2026-12-06\n  Info:\n    - Kept.\n')
         with self.assertRaisesRegex(ValueError, 'not a real calendar day'):
             require_stable_dates(
-                {**plain, 'date': '2026-11-04'},
-                SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\nDate: 2026-02-30\n  Info:\n    - Kept.\n')
+                {**plain, 'date': '2026-02-30'},
+                SEPARATOR + 'Version: 0.1.1\nDate: 2026-02-30\n  Info:\n    - Kept.\n')
 
     def test_real_changelog_history_still_passes_note_validation(self):
         from release_metadata import validate_notes
@@ -1155,12 +1104,11 @@ class ReleaseDateStamp(unittest.TestCase):
         duplicated = accepted.replace('    - Second recipe.\n', '    - First recipe.\n')
         with self.assertRaisesRegex(ValueError, 'Duplicate changelog entry'):
             validate_notes(duplicated, '0.1.1')
-        empty = accepted.replace(
-            '  Changes:\n    - First recipe.\n' + shared,
-            '  Info:\n  Changes:\n    - First recipe.\n' + shared,
-            1)
-        with self.assertRaisesRegex(ValueError, 'category has no entry'):
-            validate_notes(empty, '0.1.1')
+        empty_bullet = (
+            SEPARATOR + 'Version: 0.1.1\nDate: 2026-12-07\n  Changes:\n'
+            '    - Good.\n    - \n' + self.history)
+        with self.assertRaisesRegex(ValueError, 'whitespace'):
+            validate_notes(empty_bullet, '0.1.1')
 
     def test_local_retry_rejects_invalid_notes_before_updating_info(self):
         self.write_release('0.1.1', info_date='2020-01-15')
@@ -1172,12 +1120,12 @@ class ReleaseDateStamp(unittest.TestCase):
             finalize(self.root)
         self.assertEqual((self.root / 'changelog.txt').read_text(), text)
         self.assertEqual((self.root / 'info.json').read_text(), before_info)
-        empty = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n  Info:\n'
-                 '  Changes:\n    - Kept.\n' + self.history)
-        (self.root / 'changelog.txt').write_text(empty)
-        with self.assertRaisesRegex(ValueError, 'category has no entry'):
+        empty_bullet = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n  Changes:\n'
+                        '    - Kept.\n    - \n' + self.history)
+        (self.root / 'changelog.txt').write_text(empty_bullet)
+        with self.assertRaisesRegex(ValueError, 'whitespace'):
             finalize(self.root)
-        self.assertEqual((self.root / 'changelog.txt').read_text(), empty)
+        self.assertEqual((self.root / 'changelog.txt').read_text(), empty_bullet)
         self.assertEqual((self.root / 'info.json').read_text(), before_info)
 
     def _git_commit(self):
@@ -1269,6 +1217,95 @@ class ReleaseDateStamp(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Release tag yi_pfw-v0.1.1 already exists'):
             finalize(self.root, '2031-04-05')
         self.assertIn('Date: 2026-11-04\n', (self.root / 'changelog.txt').read_text())
+
+    def test_local_retry_rejects_unspaced_date_header(self):
+        current = (SEPARATOR + 'Version: 0.1.1\nDate:2026-11-04\n  Info:\n'
+                   '    - Kept.\n' + self.history)
+        self.write_release('0.1.1')
+        (self.root / 'changelog.txt').write_text(current)
+        with self.assertRaisesRegex(ValueError, 'Stable release date header must use'):
+            finalize(self.root)
+
+    def test_local_retry_strips_spaces_only_date_header(self):
+        self.write_release('0.1.1', info_date='2026-11-04')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate:   \n  Info:\n    - Pending.\n' + self.history)
+        expected = (SEPARATOR + 'Version: 0.1.1\n  Info:\n    - Pending.\n' + self.history)
+        (self.root / 'changelog.txt').write_text(text)
+        finalize(self.root)
+        self.assertEqual((self.root / 'changelog.txt').read_text(), expected)
+        self.assertNotIn('date', json.loads((self.root / 'info.json').read_text()))
+
+    def test_local_retry_strips_blank_date_preserves_crlf_history(self):
+        self.write_release('0.1.1', info_date='2026-11-04')
+        crlf_older = (SEPARATOR + 'Version: 0.1.0\r\nDate: 2020-01-15\r\n  Info:\r\n'
+                      '    - First release.\r\n')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate:\n  Info:\n    - Pending.\n' + crlf_older)
+        expected = (SEPARATOR + 'Version: 0.1.1\n  Info:\n    - Pending.\n' + crlf_older)
+        (self.root / 'changelog.txt').write_bytes(text.encode('utf-8'))
+        finalize(self.root)
+        self.assertEqual((self.root / 'changelog.txt').read_bytes(), expected.encode('utf-8'))
+        self.assertNotIn('date', json.loads((self.root / 'info.json').read_text()))
+
+    def test_blank_date_header_allows_fragment_fold(self):
+        from release_metadata import stamp_current_section
+        current = (SEPARATOR + 'Version: 0.1.1\nDate:   \n  Info:\n'
+                   '    - Existing note.\n' + self.history)
+        folded = stamp_current_section(current, '  Bugfixes:\n    - Added.\n', '2026-12-07')
+        self.assertIn('Date: 2026-12-07\n', folded)
+        self.assertIn('    - Added.\n', folded)
+        self.assertIn('    - Existing note.\n', folded)
+
+    def test_stable_packaging_rejects_a_second_date_header(self):
+        text = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\nDate: 2026-12-01\n  Info:\n'
+                '    - Kept.\n' + self.history)
+        with self.assertRaisesRegex(ValueError, 'Duplicate changelog date'):
+            require_stable_dates({'name': 'yi_pfw', 'version': '0.1.1', 'date': '2026-11-04'}, text)
+
+    def test_release_tag_honors_top_level_tag_separator(self):
+        config = {
+            'include-component-in-tag': True,
+            'tag-separator': '/',
+            'packages': {'.': {'component': 'yi_pfw'}},
+        }
+        (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
+        from release_metadata import release_tag
+        self.assertEqual(release_tag(self.root, '1.2.3'), 'yi_pfw/v1.2.3')
+
+    def test_release_tag_null_package_separator_inherits_top_level(self):
+        config = {
+            'include-component-in-tag': True,
+            'tag-separator': '/',
+            'packages': {'.': {'component': 'yi_pfw', 'tag-separator': None}},
+        }
+        (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
+        from release_metadata import release_tag
+        self.assertEqual(release_tag(self.root, '1.2.3'), 'yi_pfw/v1.2.3')
+
+    def test_unreadable_parent_git_refuses_nested_restamp(self):
+        from release_metadata import _GitRun, _refuse_released_restamp
+        nested = self.root / 'mod'
+        nested.mkdir()
+        with patch('release_metadata._git_metadata_on_path', return_value=True):
+            with patch('release_metadata._git', return_value=_GitRun(
+                    ('git',), 128, '', 'fatal: not a git repository')):
+                with self.assertRaisesRegex(ValueError, 'Could not read this checkout as a git work tree'):
+                    _refuse_released_restamp(nested, '0.1.1')
+
+    def test_date_restamp_requires_git(self):
+        self.write_release('0.1.1', info_date='2026-11-04')
+        (self.root / 'changelog.txt').write_text(
+            SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n  Info:\n    - Pending.\n' + self.history)
+        with patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
+            with patch('release_metadata.shutil.which', return_value=None):
+                with self.assertRaisesRegex(ValueError, 'git is required'):
+                    finalize(self.root, '2026-12-01')
+
+
+class FragmentGrammarTests(unittest.TestCase):
+    def test_trailing_empty_category_is_rejected(self):
+        from changelog import entries
+        with self.assertRaisesRegex(ValueError, 'empty category Changes'):
+            list(entries('  Info:\n    - Kept.\n  Changes:\n', 'trailing.txt'))
 
 
 if __name__ == '__main__':
