@@ -6,7 +6,7 @@ Owner requirements recorded 2026-10-09. These govern implementation and supersed
 
 - Start the restored mod at **0.5.0** when implementation begins. Set `info.json`, the package version and the first changelog section consistently.
 - The owner explicitly authorized **0.5.1** after merging Phase 1. Keep the 0.5.0 changelog section intact and accumulate this pass in 0.5.1. Hold at 0.5.1 until another version is authorized; commits, PRs and completed phases do not authorize an automatic bump.
-- Maintain root `changelog.txt` with implemented changes rather than prospective discovery tasks. The owner supplied the historical 0.4.15 entry dated 2016-10-23: "still unfinished, but now aviable at mods.factorio.com". Preserve that wording; do not invent other historical entries.
+- Keep released sections in root `changelog.txt`. Add new player-facing notes as `changelog/unreleased/*.txt` fragments instead of editing `changelog.txt`. The owner supplied the historical 0.4.15 entry dated 2016-10-23: "still unfinished, but now aviable at mods.factorio.com". Preserve that wording; do not invent other historical entries or rewrite released sections.
 - Updated owner direction: use `Date: YYYY-MM-DD`, with zero-padded month/day. The current 0.5.0 and 0.5.1 sections use `Date: 2026-10-09`; historical 0.4.15 uses `Date: 2016-10-23`. This supersedes the earlier Yuoki-style date instruction.
 - Follow Factorio's parser format: exactly 99 hyphens for the section separator, immediately followed by the section version (currently `Version: 0.5.1`); category lines indented two spaces and ending in a colon; entries indented four spaces then `- `; continuation lines indented six spaces. Avoid tabs, trailing spaces and duplicate version sections.
 
