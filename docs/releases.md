@@ -1,5 +1,11 @@
 # Releasing Yuoki Industries - Profit from War
 
+Use Python 3 and [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0)
+for packaging and release tests. Python selects and validates the sources.
+The Bun writer uses the experimental `node:zlib` ZIP API to preserve the
+previous writer's fixed timestamps and permissions. Compression changes
+the ZIP checksum. The mod itself needs neither tool.
+
 The **Release Please** workflow maintains a **draft release PR** on `main`.
 Continue merging normal changes. Put player-facing notes in
 `changelog/unreleased/<short-name>.txt` instead of editing `changelog.txt`.
